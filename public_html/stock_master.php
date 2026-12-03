@@ -119,7 +119,30 @@ try {
             'csrf' => $_SESSION['stock_alert_csrf'],
             'stocks' => $stocks,
             'active_count' => count(array_filter($stocks, static fn(array $stock): bool => $stock['enabled'])),
+            'watchlist_maximum' => stock_watchlist_maximum($connection),
+            'watchlist_count' => stock_watchlist_count($connection),
         ]);
+    }
+
+    if ($action === 'update_watchlist_limit') {
+        $maximum = filter_var($body['maximum'] ?? null, FILTER_VALIDATE_INT);
+        if ($maximum === false || $maximum < 1 || $maximum > 500) {
+            throw new InvalidArgumentException('Watchlist maximum must be between 1 and 500.');
+        }
+        $watchlistCount = stock_watchlist_count($connection);
+        if ($maximum < $watchlistCount) {
+            throw new InvalidArgumentException(
+                "The watchlist already contains $watchlistCount stocks. Maximum cannot be lower."
+            );
+        }
+        stock_alert_query(
+            $connection,
+            'UPDATE stock_watchlist_settings
+             SET max_stocks = $1, updated_at = NOW()
+             WHERE id = 1',
+            [(string)$maximum]
+        );
+        stock_master_respond(['updated' => true, 'maximum' => $maximum]);
     }
 
     if ($action === 'add') {

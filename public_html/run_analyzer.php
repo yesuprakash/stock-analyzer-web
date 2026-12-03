@@ -1,17 +1,8 @@
 <?php
 declare(strict_types=1);
 
-$scriptDirectory = str_replace('\\', '/', dirname($_SERVER['SCRIPT_NAME'] ?? '/'));
-$sessionPath = rtrim($scriptDirectory, '/') . '/';
 header('Content-Type: application/json; charset=UTF-8');
 header('Cache-Control: no-store');
-session_set_cookie_params([
-    'httponly' => true,
-    'secure' => !empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off',
-    'samesite' => 'Strict',
-    'path' => $sessionPath,
-]);
-session_start();
 
 require_once __DIR__ . DIRECTORY_SEPARATOR . 'stock_analyzer_bootstrap.php';
 
@@ -24,32 +15,12 @@ function stock_caller_respond(array $payload, int $status = 200): void
 
 $action = $_GET['action'] ?? '';
 if ($action === 'state') {
-    if (($_SESSION['stock_alert_authenticated'] ?? false) !== true) {
-        stock_caller_respond(['authenticated' => false], 401);
-    }
-    if (!isset($_SESSION['stock_alert_csrf'])) {
-        $_SESSION['stock_alert_csrf'] = bin2hex(random_bytes(32));
-    }
-    stock_caller_respond([
-        'authenticated' => true,
-        'csrf' => $_SESSION['stock_alert_csrf'],
-    ]);
+    stock_caller_respond(['ready' => true]);
 }
 
 if ($action !== 'start' || $_SERVER['REQUEST_METHOD'] !== 'POST') {
     stock_caller_respond(['error' => 'Unsupported request.'], 405);
 }
-if (($_SESSION['stock_alert_authenticated'] ?? false) !== true) {
-    stock_caller_respond(['error' => 'Sign in through Stock List or Email Alerts first.'], 401);
-}
-
-$body = json_decode((string)file_get_contents('php://input'), true);
-$csrf = is_array($body) ? ($body['csrf'] ?? '') : '';
-if (!is_string($csrf) || !isset($_SESSION['stock_alert_csrf'])
-    || !hash_equals($_SESSION['stock_alert_csrf'], $csrf)) {
-    stock_caller_respond(['error' => 'Your session expired. Reload the page and sign in again.'], 403);
-}
-
 try {
     $projectRoot = stock_analyzer_project_root();
     $script = $projectRoot . DIRECTORY_SEPARATOR . 'stock_analyzer.py';

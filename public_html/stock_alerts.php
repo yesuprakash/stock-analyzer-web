@@ -218,7 +218,7 @@ try {
         stock_alert_send_email(
             $email,
             'Stock alerts — test message',
-            'This is a test email from the Stock Performance alert manager.'
+            '<!doctype html><html><body><p>This is a test email from the Stock Performance alert manager.</p></body></html>'
         );
         stock_alert_api_respond(['sent' => true]);
     }

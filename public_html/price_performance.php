@@ -168,11 +168,49 @@ function formatStockResult(string $symbol, array $cached, bool $stale): array
     ];
 }
 
+function watchlistBody(): array
+{
+    $body = json_decode((string)file_get_contents('php://input'), true);
+    return is_array($body) ? $body : [];
+}
+
 if (!defined('PRICE_PERFORMANCE_LIBRARY_ONLY')) {
 stock_alert_log_fatal_shutdown('Price performance fatal PHP error');
 try {
     $connection = stock_alert_db();
     stock_master_ensure_schema($connection);
+
+    $action = $_GET['action'] ?? '';
+    if ($action === 'watchlist') {
+        if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+            $body = watchlistBody();
+            $symbol = strtoupper(trim((string)($body['symbol'] ?? '')));
+            if (!preg_match('/^[A-Z0-9][A-Z0-9.&-]{0,28}\.(NS|BO)$/', $symbol)) {
+                respond(['error' => 'Invalid stock symbol.'], 400);
+            }
+            $operation = strtolower(trim((string)($body['operation'] ?? '')));
+            if ($operation === 'add') {
+                $result = stock_watchlist_add($connection, $symbol);
+                respond(array_merge($result, [
+                    'symbols' => stock_watchlist_symbols($connection),
+                    'maximum' => stock_watchlist_maximum($connection),
+                ]));
+            }
+            if ($operation === 'remove') {
+                $result = stock_watchlist_remove($connection, $symbol);
+                respond(array_merge($result, [
+                    'symbols' => stock_watchlist_symbols($connection),
+                    'maximum' => stock_watchlist_maximum($connection),
+                ]));
+            }
+            respond(['error' => 'Watchlist operation must be add or remove.'], 400);
+        }
+        respond([
+            'symbols' => stock_watchlist_symbols($connection),
+            'maximum' => stock_watchlist_maximum($connection),
+        ]);
+    }
+
     $performanceStocks = stock_master_symbols($connection);
     pg_close($connection);
     if ($performanceStocks === []) {
@@ -281,6 +319,8 @@ try {
         'force_refresh' => $forceRefresh,
         'rows' => $rows,
     ]);
+} catch (InvalidArgumentException $error) {
+    respond(['error' => $error->getMessage()], 400);
 } catch (Throwable $error) {
     stock_alert_log('Price performance request failed', $error, [
         'action' => (string)($_GET['action'] ?? ''),

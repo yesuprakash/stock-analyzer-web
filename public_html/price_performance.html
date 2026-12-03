@@ -41,6 +41,8 @@
     tbody tr.selected td:first-child, tbody tr.selected td:nth-child(2) { background-color: #eef8f6; }
     .graph-cell { display: flex; align-items: center; gap: 6px; }
     .details-button, .copy-button { padding: 4px 7px; font-size: 12px; }
+    .watchlist-button { padding: 5px 8px; font-size: 12px; white-space: nowrap; }
+    .watchlist-button.remove { color: #9b1c1c; }
     #chart-panel { margin-top: 20px; border: 1px solid #ddd; padding: 12px; }
     #detail-chart { width: 100%; height: 260px; }
     .chart-label { fill: #555; font-size: 12px; }
@@ -106,6 +108,10 @@
     <label>Filter stocks
       <input id="stock-filter" type="search" placeholder="Name or symbol" autocomplete="off">
     </label>
+    <label>
+      <input id="watchlist-only" type="checkbox">
+      Watchlist only
+    </label>
     <label>Rank by
       <select id="period">
         <option value="1">1 trading session</option>
@@ -164,10 +170,10 @@
           <th data-period="75" tabindex="0" aria-label="Sort by 75-session return">75-session</th><th data-period="90" tabindex="0" aria-label="Sort by 90-session return">90-session</th>
           <th data-period="105" tabindex="0" aria-label="Sort by 105-session return">105-session</th><th data-period="120" tabindex="0" aria-label="Sort by 120-session return">120-session</th>
           <th data-period="150" tabindex="0" aria-label="Sort by 150-session return">150-session</th><th data-period="180" tabindex="0" aria-label="Sort by 180-session return">180-session</th>
-          <th id="trend-heading">60-session trend</th>
+          <th id="trend-heading">60-session trend</th><th>Watchlist</th>
         </tr>
       </thead>
-      <tbody id="results"><tr><td colspan="19">No analysis loaded.</td></tr></tbody>
+      <tbody id="results"><tr><td colspan="20">No analysis loaded.</td></tr></tbody>
     </table>
   </div>
 
@@ -226,9 +232,53 @@
     const statusBox = document.getElementById("status");
     const errorBox = document.getElementById("errors");
     const allRows = new Map();
+    const requestedSymbols = new Set(
+      (new URLSearchParams(window.location.search).get("symbols") || "")
+        .split(",")
+        .map(symbol => symbol.trim().toUpperCase())
+        .filter(Boolean)
+    );
     let selectedSymbol = null;
     let expandedSymbol = null;
     let sortDirection = "asc";
+    let watchlistSymbols = new Set();
+    let watchlistMaximum = 50;
+
+    async function loadWatchlist() {
+      const response = await fetch(`${apiUrl}?action=watchlist`);
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || "Could not load watchlist.");
+      watchlistSymbols = new Set(data.symbols || []);
+      watchlistMaximum = Number(data.maximum || 50);
+    }
+
+    async function updateWatchlist(row, button) {
+      const isWatched = watchlistSymbols.has(row.symbol);
+      button.disabled = true;
+      try {
+        const response = await fetch(`${apiUrl}?action=watchlist`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            symbol: row.symbol,
+            operation: isWatched ? "remove" : "add",
+          }),
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || "Could not update watchlist.");
+        watchlistSymbols = new Set(data.symbols || []);
+        watchlistMaximum = Number(data.maximum || watchlistMaximum);
+        errorBox.textContent = "";
+        statusBox.textContent = isWatched
+          ? `${row.symbol} removed from the watchlist.`
+          : `${row.symbol} added to the watchlist.`;
+        renderTable();
+      } catch (error) {
+        errorBox.textContent = error.message || "Could not update watchlist.";
+      } finally {
+        button.disabled = false;
+      }
+    }
 
     function formatPercent(value) {
       return value === null || value === undefined ? "—" : `${value > 0 ? "+" : ""}${Number(value).toFixed(2)}%`;
@@ -480,7 +530,14 @@
           : "none");
       });
       const searchTerm = document.getElementById("stock-filter").value.trim().toLowerCase();
+      const watchlistOnly = document.getElementById("watchlist-only").checked;
       const rows = [...allRows.values()].filter(row => {
+        if (requestedSymbols.size && !requestedSymbols.has(String(row.symbol).toUpperCase())) {
+          return false;
+        }
+        if (watchlistOnly && !watchlistSymbols.has(row.symbol)) {
+          return false;
+        }
         if (!searchTerm) return true;
         return [row.symbol, row.name, row.stock_name, row.company_name]
           .some(value => typeof value === "string" && value.toLowerCase().includes(searchTerm));
@@ -502,8 +559,11 @@
       if (rows.length === 0) {
         const tr = document.createElement("tr");
         const td = document.createElement("td");
-        td.colSpan = 19;
-        td.textContent = allRows.size ? "No stocks match this filter." : "No analysis loaded.";
+        td.colSpan = 20;
+        td.textContent = allRows.size
+          ? (watchlistOnly ? "No watched stocks match this filter." :
+            (requestedSymbols.size ? "No selected stocks match this filter." : "No stocks match this filter."))
+          : "No analysis loaded.";
         tr.appendChild(td);
         resultsBody.appendChild(tr);
         return;
@@ -581,6 +641,22 @@
           sparkCell.appendChild(graphCell);
         }
         tr.appendChild(sparkCell);
+        const watchCell = document.createElement("td");
+        const watchButton = document.createElement("button");
+        watchButton.type = "button";
+        watchButton.className = "watchlist-button";
+        const isWatched = watchlistSymbols.has(row.symbol);
+        watchButton.textContent = isWatched ? "Remove watch" : "Add to watch";
+        watchButton.classList.toggle("remove", isWatched);
+        watchButton.title = isWatched
+          ? `Remove ${row.symbol} from the watchlist`
+          : `Add ${row.symbol} to the watchlist`;
+        watchButton.addEventListener("click", event => {
+          event.stopPropagation();
+          updateWatchlist(row, watchButton);
+        });
+        watchCell.appendChild(watchButton);
+        tr.appendChild(watchCell);
         resultsBody.appendChild(tr);
       });
     }
@@ -628,7 +704,8 @@
         const latestFetch = successfulRows.map(row => row.fetched_at).filter(Boolean).sort().at(-1);
         statusBox.textContent = `${allRows.size} of ${info.count} stocks processed; ${staleCount} using older cached data. `
           + `${forceRefresh ? "A fresh API refresh was requested." : "Today's cache was used."}`
-          + `${latestFetch ? ` Latest successful fetch ${latestFetch}.` : ""}`;
+          + `${latestFetch ? ` Latest successful fetch ${latestFetch}.` : ""}`
+          + (requestedSymbols.size ? ` Showing ${requestedSymbols.size} selected stock(s).` : "");
       } catch (error) {
         statusBox.textContent = "Analysis could not be completed.";
         errorBox.textContent = error.message || "Unexpected error while loading price history.";
@@ -649,6 +726,7 @@
       renderTable();
     });
     document.getElementById("stock-filter").addEventListener("input", renderTable);
+    document.getElementById("watchlist-only").addEventListener("change", renderTable);
     document.getElementById("trend-period").addEventListener("change", () => {
       renderTable();
       drawDetail(allRows.get(selectedSymbol));
@@ -687,6 +765,16 @@
     document.getElementById("close-details").addEventListener("click", () => {
       document.getElementById("price-details").close();
     });
+
+    if (requestedSymbols.size) {
+      statusBox.textContent = `Loading performance for ${requestedSymbols.size} selected stock(s)…`;
+      analyze();
+    }
+    loadWatchlist()
+      .then(() => renderTable())
+      .catch(error => {
+        errorBox.textContent = error.message || "Could not load watchlist.";
+      });
   </script>
 </body>
 </html>

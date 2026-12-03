@@ -318,7 +318,7 @@ function stock_alert_send_email(string $recipient, string $subject, string $body
         'From: ' . mb_encode_mimeheader($fromName, 'UTF-8') . ' <' . $fromEmail . '>',
         'Subject: ' . mb_encode_mimeheader($subject, 'UTF-8'),
         'MIME-Version: 1.0',
-        'Content-Type: text/plain; charset=UTF-8',
+        'Content-Type: text/html; charset=UTF-8',
         'Content-Transfer-Encoding: 8bit',
         '',
         $body,
@@ -500,26 +500,42 @@ function stock_alert_run(bool $forceRefresh = false, bool $forceDelivery = false
                 continue;
             }
 
-            $lines = ["Stock movement alerts for $today:", ''];
+            $rows = [];
             foreach ($eligible as $event) {
                 $period = (int)$event['period_sessions'];
-                $lines[] = sprintf(
-                    "%s: %s %s %.2f%% over %d trading session(s) (%s to %s); adjusted close %.2f to %.2f.",
-                    $event['symbol'],
-                    strtoupper($event['direction']),
-                    $event['change_pct'] > 0 ? '+' : '',
-                    (float)$event['change_pct'],
-                    $period,
-                    $event['start_date'],
-                    $event['end_date'],
-                    (float)$event['start_close'],
-                    (float)$event['end_close']
-                );
+                $change = (float)$event['change_pct'];
+                $cellStyle = 'border:1px solid #cbd5e1;padding:8px;text-align:left;';
+                $rows[] = '<tr>'
+                    . '<td style="' . $cellStyle . '">' . htmlspecialchars((string)$event['symbol'], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') . '</td>'
+                    . '<td style="' . $cellStyle . '">' . htmlspecialchars(strtoupper((string)$event['direction']), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') . '</td>'
+                    . '<td style="' . $cellStyle . '">' . ($change > 0 ? '+' : '') . number_format($change, 2) . '%</td>'
+                    . '<td style="' . $cellStyle . '">' . $period . '</td>'
+                    . '<td style="' . $cellStyle . '">' . htmlspecialchars((string)$event['start_date'], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') . '</td>'
+                    . '<td style="' . $cellStyle . '">' . htmlspecialchars((string)$event['end_date'], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') . '</td>'
+                    . '<td style="' . $cellStyle . '">' . number_format((float)$event['start_close'], 2) . '</td>'
+                    . '<td style="' . $cellStyle . '">' . number_format((float)$event['end_close'], 2) . '</td>'
+                    . '</tr>';
             }
+            $headerStyle = 'background:#e2e8f0;border:1px solid #cbd5e1;padding:8px;text-align:left;';
+            $body = '<!doctype html><html><body style="font-family:Arial,sans-serif;color:#1f2937;">'
+                . '<p>Stock movement alerts for ' . htmlspecialchars($today, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') . ':</p>'
+                . '<table cellpadding="0" cellspacing="0" style="border-collapse:collapse;font-size:14px;">'
+                . '<thead><tr>'
+                . '<th style="' . $headerStyle . '">Symbol</th>'
+                . '<th style="' . $headerStyle . '">Direction</th>'
+                . '<th style="' . $headerStyle . '">Change</th>'
+                . '<th style="' . $headerStyle . '">Sessions</th>'
+                . '<th style="' . $headerStyle . '">Start date</th>'
+                . '<th style="' . $headerStyle . '">End date</th>'
+                . '<th style="' . $headerStyle . '">Start adjusted close</th>'
+                . '<th style="' . $headerStyle . '">End adjusted close</th>'
+                . '</tr></thead><tbody>'
+                . implode('', $rows)
+                . '</tbody></table></body></html>';
 
             $error = null;
             try {
-                stock_alert_send_email($recipient['email'], "Stock movement alerts — $today", implode("\n", $lines));
+                stock_alert_send_email($recipient['email'], "Stock movement alerts — $today", $body);
                 $emailsSent++;
             } catch (Throwable $sendError) {
                 stock_alert_log('Stock alert email delivery failed', $sendError);

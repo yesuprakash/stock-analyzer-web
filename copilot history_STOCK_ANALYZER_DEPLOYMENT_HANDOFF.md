@@ -303,3 +303,41 @@ The updated archive was copied to the server-files collection and verified by SH
 - All 13 Python unit tests passed.
 - PHP lint, Python compilation, inline JavaScript syntax, and `git diff --check` passed.
 - The Screen Logic link was verified on all seven HTML pages (six existing pages plus the reference page).
+
+## 2026-11-24 Performance result handoff and Stock Caller access changes
+
+### Near Entry / Market Correction to Performance
+
+The user requested navigation from each screen to Performance with only that screen's current results shown. Local changes:
+
+- `public_html/near_entry.html` adds a **View Results in Performance** button. It is enabled after results load and passes the displayed result symbols as a comma-separated `symbols` query parameter.
+- `public_html/market_correction.html` adds the same button and passes the displayed Market Correction result symbols.
+- `public_html/price_performance.html` filters rendered rows against the `symbols` query parameter. A follow-up fix automatically starts Performance analysis when the page is opened with selected symbols; before that fix, the URL filter was present but analysis did not start until the user clicked Analyze.
+
+The user confirmed the navigation reached Performance with the symbols in the query string, but the grid was empty. The auto-analysis fix was then made locally. JavaScript syntax checks and `git diff --check` passed. Deploy the three HTML files above together to `/home/bhavat5/public_html/`; the auto-analysis fix is in `price_performance.html`. Server verification after that fix is not confirmed.
+
+### Stock Caller login removal
+
+At the user's request, the shared Stock List / Email Alerts session and CSRF requirements were removed from the Stock Caller page and its run/log endpoints:
+
+- `public_html/stockcaller.html` no longer requires sign-in or sends a CSRF token.
+- `public_html/run_analyzer.php` exposes its state and analyzer start actions without the management session or CSRF check.
+- `public_html/view_log.php` serves the analyzer log without requiring that session.
+
+Stock List and Email Alerts authentication itself was not changed. The user must be aware that anyone who can access these Stock Caller endpoints can now start the analyzer and read its private run log. PHP lint for both endpoints, JavaScript syntax validation, and `git diff --check` passed locally.
+
+After deployment, the user reported `Could not start analyzer: Call to undefined function stock_analyzer_project_root()`. The local `public_html/run_analyzer.php` requires `stock_analyzer_bootstrap.php`, where `stock_analyzer_project_root()` is defined. The likely cause is that the server has an older or incomplete bootstrap file. Deploy the current `public_html/stock_analyzer_bootstrap.php` as well as `stockcaller.html`, `run_analyzer.php`, and `view_log.php` to `/home/bhavat5/public_html/`. The same bootstrap function is needed to resolve the project path for log reads. The user has not yet confirmed deploying this bootstrap or successful analyzer execution.
+
+### Current deployment checklist
+
+For all changes since the prior deployment archive, deploy the following local files to `/home/bhavat5/public_html/`:
+
+- `near_entry.html`
+- `market_correction.html`
+- `price_performance.html`
+- `stockcaller.html`
+- `run_analyzer.php`
+- `view_log.php`
+- `stock_analyzer_bootstrap.php`
+
+No database migration, `.env`, or virtual-environment update is required for these UI and endpoint changes. The previously documented `stock-analyzer-deploy.zip` predates these latest edits and should not be assumed to contain them. No successful post-deployment validation is confirmed yet.

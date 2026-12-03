@@ -142,6 +142,9 @@
   </label>
 
   <button onclick="loadData()">Apply</button>
+  <button id="performance-button" type="button" onclick="openPerformance()" disabled>
+    View Results in Performance
+  </button>
 </div>
 
 <p>
@@ -216,6 +219,8 @@ function loadData() {
     })
     .then(data => {
       tbody.innerHTML = "";
+      const performanceButton = document.getElementById("performance-button");
+      performanceButton.disabled = data.length === 0;
       if (data.length === 0) {
         const row = document.createElement("tr");
         const cell = document.createElement("td");
@@ -270,6 +275,14 @@ function loadData() {
       row.appendChild(cell);
       tbody.appendChild(row);
     });
+}
+
+function openPerformance() {
+  const symbols = [...document.querySelectorAll("#tbl tbody tr")]
+    .map(row => row.cells[0]?.textContent.trim())
+    .filter(symbol => symbol && symbol !== "-");
+  if (!symbols.length) return;
+  window.location.href = `price_performance.html?symbols=${encodeURIComponent([...new Set(symbols)].join(","))}`;
 }
 
 </script>
