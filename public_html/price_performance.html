@@ -14,7 +14,6 @@
     label { display: grid; gap: 4px; font-size: 13px; }
     select, button, input { padding: 7px 10px; font-size: 14px; }
     button { cursor: pointer; }
-    #status { margin: 12px 0; color: #555; }
     #errors { color: #9b1c1c; white-space: pre-wrap; }
     .table-wrap { overflow: auto; max-height: 65vh; border: 1px solid #ccc; }
     table { border-collapse: separate; border-spacing: 0; width: 100%; min-width: 1800px; }
@@ -46,7 +45,6 @@
     #chart-panel { margin-top: 20px; border: 1px solid #ddd; padding: 12px; }
     #detail-chart { width: 100%; height: 260px; }
     .chart-label { fill: #555; font-size: 12px; }
-    .note { color: #666; font-size: 12px; }
     dialog { width: min(1100px, 94vw); max-height: 90vh; border: 1px solid #aaa; border-radius: 6px; padding: 18px; }
     dialog::backdrop { background: rgb(0 0 0 / 45%); }
     .dialog-header { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
@@ -63,12 +61,10 @@
       .navbar { display: flex; overflow-x: auto; white-space: nowrap; margin: -10px -10px 14px; -webkit-overflow-scrolling: touch; }
       .navbar a { float: none; flex: 0 0 auto; padding: 12px 13px; font-size: 14px; }
       h2 { font-size: 20px; }
-      body > p { font-size: 13px; }
       .controls { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; align-items: stretch; }
       .controls > button { min-height: 42px; }
       .controls label { font-size: 12px; }
       .controls select, .controls input { width: 100%; min-width: 0; }
-      #status { font-size: 13px; }
       .table-wrap { max-height: 60vh; overflow: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; }
       table { min-width: 1800px; }
       th, td { padding: 8px 9px; font-size: 12px; }
@@ -100,8 +96,6 @@
   </nav>
 
   <h2>Stock Performance Analyzer</h2>
-  <p>Compare adjusted daily closing prices across the stock list. Prices are fetched from Yahoo Finance and cached privately once per day.</p>
-
   <div class="controls">
     <button id="analyze" type="button">Analyze / Load today's data</button>
     <button id="force-refresh" type="button">Force fresh API refresh</button>
@@ -154,9 +148,7 @@
     </label>
   </div>
 
-  <div id="status" role="status">Click Analyze to load today's cached data or fetch missing prices.</div>
   <div id="errors" role="alert"></div>
-  <p class="note">On mobile, swipe the table horizontally to view return periods; the Sl No and Stock columns stay in place.</p>
   <div class="table-wrap">
     <table>
       <thead>
@@ -173,7 +165,7 @@
           <th id="trend-heading">60-session trend</th><th>Watchlist</th>
         </tr>
       </thead>
-      <tbody id="results"><tr><td colspan="20">No analysis loaded.</td></tr></tbody>
+      <tbody id="results"></tbody>
     </table>
   </div>
 
@@ -182,7 +174,6 @@
     <div class="detail-chart-wrap">
       <svg id="detail-chart" viewBox="0 0 900 260" role="img" aria-label="Selected stock adjusted close prices"></svg>
     </div>
-    <div class="note">Returns compare the latest available daily adjusted close with the close N trading sessions earlier. Provider errors are shown per stock; failed refreshes use the last successfully cached data when available.</div>
   </section>
 
   <dialog id="price-details">
@@ -229,7 +220,6 @@
     const periods = [1, 2, 3, 4, 5, 10, 15, 30, 45, 60, 75, 90, 105, 120, 150, 180];
     const batchSize = 10;
     const resultsBody = document.getElementById("results");
-    const statusBox = document.getElementById("status");
     const errorBox = document.getElementById("errors");
     const allRows = new Map();
     const requestedSymbols = new Set(
@@ -269,9 +259,6 @@
         watchlistSymbols = new Set(data.symbols || []);
         watchlistMaximum = Number(data.maximum || watchlistMaximum);
         errorBox.textContent = "";
-        statusBox.textContent = isWatched
-          ? `${row.symbol} removed from the watchlist.`
-          : `${row.symbol} added to the watchlist.`;
         renderTable();
       } catch (error) {
         errorBox.textContent = error.message || "Could not update watchlist.";
@@ -346,7 +333,6 @@
         await writeClipboard(stockRowClipboardText(row));
         errorBox.textContent = "";
         button.textContent = "Copied";
-        statusBox.textContent = `Copied ${row.symbol} session returns and reference prices.`;
         window.setTimeout(() => {
           if (button.isConnected) button.textContent = "Copy";
         }, 1500);
@@ -557,15 +543,6 @@
 
       resultsBody.replaceChildren();
       if (rows.length === 0) {
-        const tr = document.createElement("tr");
-        const td = document.createElement("td");
-        td.colSpan = 20;
-        td.textContent = allRows.size
-          ? (watchlistOnly ? "No watched stocks match this filter." :
-            (requestedSymbols.size ? "No selected stocks match this filter." : "No stocks match this filter."))
-          : "No analysis loaded.";
-        tr.appendChild(td);
-        resultsBody.appendChild(tr);
         return;
       }
 
@@ -677,7 +654,6 @@
         const failures = [];
 
         for (let offset = 0; offset < info.count; offset += batchSize) {
-          statusBox.textContent = `Analyzing stocks ${Math.min(offset + 1, info.count)}–${Math.min(offset + batchSize, info.count)} of ${info.count}…`;
           const response = await fetch(
             `${apiUrl}?action=analyze&offset=${offset}&limit=${batchSize}&force=${forceRefresh ? 1 : 0}`
           );
@@ -692,22 +668,12 @@
           renderTable();
           const selected = allRows.get(selectedSymbol);
           if (selected) drawDetail(selected);
-          statusBox.textContent = `${allRows.size} of ${info.count} stocks processed; ${failures.length} price errors.`
-            + (forceRefresh ? " Forcing fresh API requests." : "");
         }
 
         errorBox.textContent = failures.length
           ? `Some symbols could not be refreshed:\n${failures.join("\n")}`
           : "";
-        const successfulRows = [...allRows.values()].filter(row => !row.error);
-        const staleCount = successfulRows.filter(row => row.stale).length;
-        const latestFetch = successfulRows.map(row => row.fetched_at).filter(Boolean).sort().at(-1);
-        statusBox.textContent = `${allRows.size} of ${info.count} stocks processed; ${staleCount} using older cached data. `
-          + `${forceRefresh ? "A fresh API refresh was requested." : "Today's cache was used."}`
-          + `${latestFetch ? ` Latest successful fetch ${latestFetch}.` : ""}`
-          + (requestedSymbols.size ? ` Showing ${requestedSymbols.size} selected stock(s).` : "");
       } catch (error) {
-        statusBox.textContent = "Analysis could not be completed.";
         errorBox.textContent = error.message || "Unexpected error while loading price history.";
       } finally {
         document.getElementById("analyze").disabled = false;
@@ -767,7 +733,6 @@
     });
 
     if (requestedSymbols.size) {
-      statusBox.textContent = `Loading performance for ${requestedSymbols.size} selected stock(s)…`;
       analyze();
     }
     loadWatchlist()
