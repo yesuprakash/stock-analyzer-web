@@ -16,6 +16,11 @@
     button { cursor: pointer; }
     #errors { color: #9b1c1c; white-space: pre-wrap; }
     #refresh-summary { color: #334155; font-size: 13px; white-space: pre-wrap; }
+    #loading-status { display: flex; align-items: center; gap: 8px; min-height: 20px; color: #334155; font-size: 14px; }
+    #loading-status[hidden] { display: none; }
+    .loading-spinner { width: 14px; height: 14px; border: 2px solid #cbd5e1; border-top-color: #2563eb; border-radius: 50%; animation: loading-spin 0.8s linear infinite; }
+    @keyframes loading-spin { to { transform: rotate(360deg); } }
+    @media (prefers-reduced-motion: reduce) { .loading-spinner { animation-duration: 2s; } }
     .table-wrap { overflow: auto; max-height: 65vh; border: 1px solid #ccc; }
     table { border-collapse: separate; border-spacing: 0; width: 100%; min-width: 1800px; }
     th, td { border-bottom: 1px solid #ddd; padding: 7px 9px; text-align: right; white-space: nowrap; font-size: 13px; }
@@ -148,8 +153,12 @@
       </select>
     </label>
   </div>
-  <div id="refresh-summary" role="status" aria-live="polite"></div>
 
+  <div id="loading-status" role="status" aria-live="polite" hidden>
+    <span class="loading-spinner" aria-hidden="true"></span>
+    <span id="loading-message"></span>
+  </div>
+  <div id="refresh-summary" role="status" aria-live="polite"></div>
   <div id="errors" role="alert"></div>
   <div class="table-wrap">
     <table>
@@ -221,9 +230,11 @@
     const apiUrl = "price_performance.php";
     const periods = [1, 2, 3, 4, 5, 10, 15, 30, 45, 60, 75, 90, 105, 120, 150, 180];
     const batchSize = 10;
-    const refreshSummary = document.getElementById("refresh-summary");
     const resultsBody = document.getElementById("results");
     const errorBox = document.getElementById("errors");
+    const loadingStatus = document.getElementById("loading-status");
+    const loadingMessage = document.getElementById("loading-message");
+    const refreshSummary = document.getElementById("refresh-summary");
     const allRows = new Map();
     const requestedSymbols = new Set(
       (new URLSearchParams(window.location.search).get("symbols") || "")
@@ -642,10 +653,12 @@
     }
 
     async function analyze(forceRefresh = false) {
-      refreshSummary.textContent = "";
       const button = document.getElementById(forceRefresh ? "force-refresh" : "analyze");
       button.disabled = true;
       document.getElementById(forceRefresh ? "analyze" : "force-refresh").disabled = true;
+      loadingMessage.textContent = "Loading stock list...";
+      loadingStatus.hidden = false;
+      refreshSummary.textContent = "";
       errorBox.textContent = "";
       allRows.clear();
       selectedSymbol = null;
@@ -658,16 +671,18 @@
         const failures = [];
 
         for (let offset = 0; offset < info.count; offset += batchSize) {
+          loadingMessage.textContent =
+            `Loading stock rates: ${Math.min(offset + batchSize, info.count)} of ${info.count} stocks...`;
           const response = await fetch(
+            `${apiUrl}?action=analyze&offset=${offset}&limit=${batchSize}&force=${forceRefresh ? 1 : 0}`
+          );
+          const payload = await response.json();
+          if (!response.ok) throw new Error(payload.error || `Analysis failed (HTTP ${response.status}).`);
           if (forceRefresh && payload.pruned_history) {
             refreshSummary.textContent =
               `10-day alert cleanup: removed ${payload.pruned_history.events} events and `
               + `${payload.pruned_history.runs} run records.`;
           }
-            `${apiUrl}?action=analyze&offset=${offset}&limit=${batchSize}&force=${forceRefresh ? 1 : 0}`
-          );
-          const payload = await response.json();
-          if (!response.ok) throw new Error(payload.error || `Analysis failed (HTTP ${response.status}).`);
 
           for (const row of payload.rows) {
             allRows.set(row.symbol, row);
@@ -687,12 +702,16 @@
       } finally {
         document.getElementById("analyze").disabled = false;
         document.getElementById("force-refresh").disabled = false;
+        loadingStatus.hidden = true;
       }
     }
 
     document.getElementById("analyze").addEventListener("click", analyze);
     document.getElementById("force-refresh").addEventListener("click", () => {
-      if (confirm("Force a fresh Yahoo Finance request for all 130 stocks? This bypasses today's cache and may use substantial API request quota.")) {
+      if (confirm(
+        "Force a fresh Yahoo Finance request for all active stocks? This also removes alert history older than 10 days, "
+        + "bypasses today's cache, and may use substantial API request quota."
+      )) {
         analyze(true);
       }
     });
