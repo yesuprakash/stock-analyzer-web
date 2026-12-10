@@ -4,6 +4,8 @@ declare(strict_types=1);
 require_once __DIR__ . DIRECTORY_SEPARATOR . 'stock_alert_lib.php';
 require_once __DIR__ . DIRECTORY_SEPARATOR . 'stock_master_lib.php';
 
+const STOCK_RESEARCH_REFRESH_ENABLED = false;
+
 const STOCK_RESEARCH_RATINGS = [
     'STRONG_BUY',
     'BUY',
@@ -365,6 +367,13 @@ function stock_research_fetch_news(array $stocks, string $apiKey): array
 
 function stock_research_run(): array
 {
+    if (!STOCK_RESEARCH_REFRESH_ENABLED) {
+        return [
+            'status' => 'disabled',
+            'message' => 'Research refresh is disabled; no database writes were made.',
+        ];
+    }
+
     $connection = stock_alert_db();
     $runId = null;
     $lockAcquired = false;
@@ -384,6 +393,12 @@ function stock_research_run(): array
             throw new RuntimeException('Could not acquire the research-run lock.');
         }
         $lockAcquired = true;
+
+        stock_alert_query(
+            $connection,
+            "DELETE FROM stock_research_runs
+             WHERE started_at < NOW() - INTERVAL '10 days'"
+        );
 
         $tradingDate = (new DateTimeImmutable('now', new DateTimeZone('Asia/Kolkata')))->format('Y-m-d');
         $runResult = stock_alert_query(

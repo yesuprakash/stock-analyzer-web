@@ -1,8 +1,6 @@
 <?php
 declare(strict_types=1);
 
-const STOCK_ALERT_PERIODS = [1, 3, 5];
-
 function stock_alert_log(string $event, ?Throwable $error = null, array $context = []): void
 {
     $logDirectory = dirname(__DIR__) . DIRECTORY_SEPARATOR . 'logs';
@@ -70,15 +68,6 @@ function stock_alert_env(string $key, ?string $default = null): ?string
     return isset($fileValues[$key]) ? (string)$fileValues[$key] : $default;
 }
 
-function stock_alert_default_thresholds(): array
-{
-    return [
-        '1' => ['fall' => 5.0, 'rise' => 5.0],
-        '3' => ['fall' => 8.0, 'rise' => 8.0],
-        '5' => ['fall' => 12.0, 'rise' => 12.0],
-    ];
-}
-
 function stock_alert_db()
 {
     if (!function_exists('pg_connect')) {
@@ -141,24 +130,28 @@ function stock_alert_ensure_schema($connection): void
             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
             updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         )",
-        "CREATE TABLE IF NOT EXISTS stock_alert_settings (
-            id SMALLINT PRIMARY KEY CHECK (id = 1),
-            enabled BOOLEAN NOT NULL DEFAULT TRUE,
-            thresholds JSONB NOT NULL,
-            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        "CREATE TABLE IF NOT EXISTS stock_alert_rules (
+            scope TEXT NOT NULL CHECK (scope IN ('general', 'watchlist')),
+            lookback_sessions SMALLINT NOT NULL CHECK (lookback_sessions BETWEEN 1 AND 180),
+            active BOOLEAN NOT NULL DEFAULT FALSE,
+            fall_threshold NUMERIC(6, 2) NOT NULL CHECK (fall_threshold BETWEEN 0.1 AND 100),
+            rise_threshold NUMERIC(6, 2) NOT NULL CHECK (rise_threshold BETWEEN 0.1 AND 100),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            PRIMARY KEY (scope, lookback_sessions)
         )",
         "CREATE TABLE IF NOT EXISTS stock_alert_events (
             id BIGSERIAL PRIMARY KEY,
+            alert_scope TEXT NOT NULL DEFAULT 'general' CHECK (alert_scope IN ('general', 'watchlist')),
             symbol TEXT NOT NULL,
             direction TEXT NOT NULL CHECK (direction IN ('rise', 'fall')),
-            period_sessions SMALLINT NOT NULL CHECK (period_sessions IN (1, 3, 5)),
+            period_sessions SMALLINT NOT NULL CHECK (period_sessions BETWEEN 1 AND 180),
             start_date DATE NOT NULL,
             end_date DATE NOT NULL,
             change_pct NUMERIC(10, 4) NOT NULL,
             start_close NUMERIC(18, 4) NOT NULL,
             end_close NUMERIC(18, 4) NOT NULL,
             detected_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-            UNIQUE (symbol, direction, period_sessions, end_date)
+            UNIQUE (alert_scope, symbol, direction, period_sessions, end_date)
         )",
         "CREATE TABLE IF NOT EXISTS stock_alert_deliveries (
             id BIGSERIAL PRIMARY KEY,
@@ -184,31 +177,30 @@ function stock_alert_ensure_schema($connection): void
         stock_alert_query($connection, $query);
     }
 
-    $defaults = json_encode(stock_alert_default_thresholds(), JSON_THROW_ON_ERROR);
-    stock_alert_query(
-        $connection,
-        "INSERT INTO stock_alert_settings (id, enabled, thresholds)
-         VALUES (1, TRUE, $1::jsonb) ON CONFLICT (id) DO NOTHING",
-        [$defaults]
-    );
 }
 
-function stock_alert_load_settings($connection): array
+function stock_alert_load_rules($connection): array
 {
     $result = stock_alert_query(
         $connection,
-        'SELECT enabled, thresholds FROM stock_alert_settings WHERE id = 1'
+        'SELECT scope, lookback_sessions, active, fall_threshold, rise_threshold
+         FROM stock_alert_rules
+         ORDER BY scope, lookback_sessions'
     );
-    $row = pg_fetch_assoc($result);
-    $thresholds = json_decode($row['thresholds'] ?? '{}', true);
-    if (!is_array($thresholds)) {
-        $thresholds = stock_alert_default_thresholds();
+    $rules = pg_fetch_all($result) ?: [];
+    if ($rules === []) {
+        throw new RuntimeException('No alert rules are configured. Run stock_alert_database_rules_migration.sql.');
     }
 
-    return [
-        'enabled' => ($row['enabled'] ?? 'f') === 't',
-        'thresholds' => $thresholds,
-    ];
+    foreach ($rules as &$rule) {
+        $rule['active'] = $rule['active'] === 't';
+        $rule['lookback_sessions'] = (int)$rule['lookback_sessions'];
+        $rule['fall_threshold'] = (float)$rule['fall_threshold'];
+        $rule['rise_threshold'] = (float)$rule['rise_threshold'];
+    }
+    unset($rule);
+
+    return $rules;
 }
 
 function stock_alert_cache_path(): string
@@ -281,6 +273,33 @@ function stock_alert_refresh_cache(bool $forceRefresh, array $symbols): array
         flock($lock, LOCK_UN);
         fclose($lock);
     }
+}
+
+function stock_alert_prune_history($connection): array
+{
+    $today = (new DateTimeImmutable('now', new DateTimeZone('Asia/Kolkata')))->format('Y-m-d');
+    stock_alert_query($connection, 'BEGIN');
+    try {
+        $events = stock_alert_query(
+            $connection,
+            "DELETE FROM stock_alert_events
+             WHERE detected_at < NOW() - INTERVAL '10 days'"
+        );
+        $runs = stock_alert_query(
+            $connection,
+            'DELETE FROM stock_alert_runs WHERE run_date < $1::date - 10',
+            [$today]
+        );
+        stock_alert_query($connection, 'COMMIT');
+    } catch (Throwable $cleanupError) {
+        stock_alert_query($connection, 'ROLLBACK');
+        throw $cleanupError;
+    }
+
+    return [
+        'events' => pg_affected_rows($events),
+        'runs' => pg_affected_rows($runs),
+    ];
 }
 
 function stock_alert_smtp_configured(): bool
@@ -360,11 +379,6 @@ function stock_alert_run(bool $forceRefresh = false, bool $forceDelivery = false
     $connection = stock_alert_db();
     stock_alert_ensure_schema($connection);
     stock_master_ensure_schema($connection);
-    $symbols = stock_master_symbols($connection);
-    if ($symbols === []) {
-        pg_close($connection);
-        throw new RuntimeException('No active stocks are available in stock_master.');
-    }
     if (!pg_query($connection, 'SELECT pg_advisory_lock(771903140)')) {
         pg_close($connection);
         throw new RuntimeException('Could not acquire the alert-run lock.');
@@ -372,6 +386,8 @@ function stock_alert_run(bool $forceRefresh = false, bool $forceDelivery = false
 
     try {
         $today = (new DateTimeImmutable('now', new DateTimeZone('Asia/Kolkata')))->format('Y-m-d');
+        $prunedHistory = stock_alert_prune_history($connection);
+
         $previousRun = stock_alert_query(
             $connection,
             "SELECT status FROM stock_alert_runs WHERE run_date = $1::date",
@@ -389,19 +405,34 @@ function stock_alert_run(bool $forceRefresh = false, bool $forceDelivery = false
             [$today]
         );
 
-        $refresh = stock_alert_refresh_cache($mustRefresh, $symbols);
-        $settings = stock_alert_load_settings($connection);
+        $rules = stock_alert_load_rules($connection);
+        $rulesByScope = ['general' => [], 'watchlist' => []];
+        foreach ($rules as $rule) {
+            if ($rule['active']) {
+                $rulesByScope[$rule['scope']][] = $rule;
+            }
+        }
+
+        $symbolsByScope = [
+            'general' => $rulesByScope['general'] === [] ? [] : stock_master_symbols($connection),
+            'watchlist' => $rulesByScope['watchlist'] === [] ? [] : stock_watchlist_symbols($connection),
+        ];
+        $symbolsToRefresh = array_values(array_unique(array_merge(
+            $symbolsByScope['general'],
+            $symbolsByScope['watchlist']
+        )));
+        $refresh = stock_alert_refresh_cache($mustRefresh, $symbolsToRefresh);
         $recipientsResult = stock_alert_query(
             $connection,
             'SELECT id, email, alert_rises, alert_falls
              FROM stock_alert_recipients WHERE enabled = TRUE ORDER BY id'
         );
         $recipients = pg_fetch_all($recipientsResult) ?: [];
-        $eventIds = [];
+        $eventIdsByScope = ['general' => [], 'watchlist' => []];
         $newEvents = 0;
 
-        if ($settings['enabled']) {
-            foreach ($symbols as $symbol) {
+        foreach (['general', 'watchlist'] as $scope) {
+            foreach ($symbolsByScope[$scope] as $symbol) {
                 $entry = $refresh['cache'][$symbol] ?? null;
                 if (!is_array($entry) || ($entry['fetched_date'] ?? null) !== $today) {
                     continue;
@@ -412,7 +443,8 @@ function stock_alert_run(bool $forceRefresh = false, bool $forceDelivery = false
                     continue;
                 }
 
-                foreach (STOCK_ALERT_PERIODS as $period) {
+                foreach ($rulesByScope[$scope] as $rule) {
+                    $period = $rule['lookback_sessions'];
                     $startIndex = $lastIndex - $period;
                     if ($startIndex < 0) {
                         continue;
@@ -423,15 +455,11 @@ function stock_alert_run(bool $forceRefresh = false, bool $forceDelivery = false
                         continue;
                     }
                     $change = ((float)$end['close'] / (float)$start['close'] - 1) * 100;
-                    $threshold = $settings['thresholds'][(string)$period] ?? null;
-                    if (!is_array($threshold)) {
-                        continue;
-                    }
 
                     $direction = null;
-                    if ($change <= -(float)($threshold['fall'] ?? INF)) {
+                    if ($change <= -$rule['fall_threshold']) {
                         $direction = 'fall';
-                    } elseif ($change >= (float)($threshold['rise'] ?? INF)) {
+                    } elseif ($change >= $rule['rise_threshold']) {
                         $direction = 'rise';
                     }
                     if ($direction === null) {
@@ -441,12 +469,12 @@ function stock_alert_run(bool $forceRefresh = false, bool $forceDelivery = false
                     $inserted = stock_alert_query(
                         $connection,
                         "INSERT INTO stock_alert_events
-                           (symbol, direction, period_sessions, start_date, end_date, change_pct, start_close, end_close)
-                         VALUES ($1, $2, $3, $4::date, $5::date, $6, $7, $8)
-                         ON CONFLICT (symbol, direction, period_sessions, end_date) DO NOTHING
+                           (alert_scope, symbol, direction, period_sessions, start_date, end_date, change_pct, start_close, end_close)
+                         VALUES ($1, $2, $3, $4, $5::date, $6::date, $7, $8, $9)
+                         ON CONFLICT (alert_scope, symbol, direction, period_sessions, end_date) DO NOTHING
                          RETURNING id",
                         [
-                            $symbol, $direction, (string)$period, $start['date'], $end['date'],
+                            $scope, $symbol, $direction, (string)$period, $start['date'], $end['date'],
                             (string)$change, (string)$start['close'], (string)$end['close'],
                         ]
                     );
@@ -458,14 +486,14 @@ function stock_alert_run(bool $forceRefresh = false, bool $forceDelivery = false
                         $existing = stock_alert_query(
                             $connection,
                             "SELECT id FROM stock_alert_events
-                             WHERE symbol = $1 AND direction = $2 AND period_sessions = $3
-                               AND end_date = $4::date",
-                            [$symbol, $direction, (string)$period, $end['date']]
+                             WHERE alert_scope = $1 AND symbol = $2 AND direction = $3
+                               AND period_sessions = $4 AND end_date = $5::date",
+                            [$scope, $symbol, $direction, (string)$period, $end['date']]
                         );
                         $eventId = pg_fetch_result($existing, 0, 'id');
                     }
                     if ($eventId !== false) {
-                        $eventIds[(string)$eventId] = true;
+                        $eventIdsByScope[$scope][(string)$eventId] = true;
                     }
                 }
             }
@@ -473,87 +501,96 @@ function stock_alert_run(bool $forceRefresh = false, bool $forceDelivery = false
 
         $deliveryErrors = [];
         $emailsSent = 0;
-        foreach ($recipients as $recipient) {
-            $eligible = [];
-            foreach (array_keys($eventIds) as $eventId) {
-                $events = stock_alert_query(
-                    $connection,
-                    "SELECT e.* FROM stock_alert_events e
-                     WHERE e.id = $1
-                       AND (($2::boolean AND e.direction = 'rise') OR ($3::boolean AND e.direction = 'fall'))
-                       AND ($5::boolean OR NOT EXISTS (
-                             SELECT 1 FROM stock_alert_deliveries d
-                             WHERE d.event_id = e.id AND d.recipient_id = $4 AND d.status = 'sent'
-                           ))
-                     ORDER BY e.end_date DESC, e.symbol, e.period_sessions",
-                    [
-                        $eventId,
-                        $recipient['alert_rises'],
-                        $recipient['alert_falls'],
-                        $recipient['id'],
-                        $forceDelivery ? 'true' : 'false',
-                    ]
-                );
-                $eligible = array_merge($eligible, pg_fetch_all($events) ?: []);
-            }
-            if ($eligible === []) {
-                continue;
-            }
+        foreach (['general', 'watchlist'] as $scope) {
+            foreach ($recipients as $recipient) {
+                $eligible = [];
+                foreach (array_keys($eventIdsByScope[$scope]) as $eventId) {
+                    $events = stock_alert_query(
+                        $connection,
+                        "SELECT e.* FROM stock_alert_events e
+                         WHERE e.id = $1 AND e.alert_scope = $2
+                           AND (($3::boolean AND e.direction = 'rise') OR ($4::boolean AND e.direction = 'fall'))
+                           AND ($6::boolean OR NOT EXISTS (
+                                 SELECT 1 FROM stock_alert_deliveries d
+                                 WHERE d.event_id = e.id AND d.recipient_id = $5 AND d.status = 'sent'
+                               ))
+                         ORDER BY e.end_date DESC, e.symbol, e.period_sessions",
+                        [
+                            $eventId,
+                            $scope,
+                            $recipient['alert_rises'],
+                            $recipient['alert_falls'],
+                            $recipient['id'],
+                            $forceDelivery ? 'true' : 'false',
+                        ]
+                    );
+                    $eligible = array_merge($eligible, pg_fetch_all($events) ?: []);
+                }
+                if ($eligible === []) {
+                    continue;
+                }
 
-            $rows = [];
-            foreach ($eligible as $event) {
-                $period = (int)$event['period_sessions'];
-                $change = (float)$event['change_pct'];
-                $cellStyle = 'border:1px solid #cbd5e1;padding:8px;text-align:left;';
-                $rows[] = '<tr>'
-                    . '<td style="' . $cellStyle . '">' . htmlspecialchars((string)$event['symbol'], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') . '</td>'
-                    . '<td style="' . $cellStyle . '">' . htmlspecialchars(strtoupper((string)$event['direction']), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') . '</td>'
-                    . '<td style="' . $cellStyle . '">' . ($change > 0 ? '+' : '') . number_format($change, 2) . '%</td>'
-                    . '<td style="' . $cellStyle . '">' . $period . '</td>'
-                    . '<td style="' . $cellStyle . '">' . htmlspecialchars((string)$event['start_date'], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') . '</td>'
-                    . '<td style="' . $cellStyle . '">' . htmlspecialchars((string)$event['end_date'], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') . '</td>'
-                    . '<td style="' . $cellStyle . '">' . number_format((float)$event['start_close'], 2) . '</td>'
-                    . '<td style="' . $cellStyle . '">' . number_format((float)$event['end_close'], 2) . '</td>'
-                    . '</tr>';
-            }
-            $headerStyle = 'background:#e2e8f0;border:1px solid #cbd5e1;padding:8px;text-align:left;';
-            $body = '<!doctype html><html><body style="font-family:Arial,sans-serif;color:#1f2937;">'
-                . '<p>Stock movement alerts for ' . htmlspecialchars($today, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') . ':</p>'
-                . '<table cellpadding="0" cellspacing="0" style="border-collapse:collapse;font-size:14px;">'
-                . '<thead><tr>'
-                . '<th style="' . $headerStyle . '">Symbol</th>'
-                . '<th style="' . $headerStyle . '">Direction</th>'
-                . '<th style="' . $headerStyle . '">Change</th>'
-                . '<th style="' . $headerStyle . '">Sessions</th>'
-                . '<th style="' . $headerStyle . '">Start date</th>'
-                . '<th style="' . $headerStyle . '">End date</th>'
-                . '<th style="' . $headerStyle . '">Start adjusted close</th>'
-                . '<th style="' . $headerStyle . '">End adjusted close</th>'
-                . '</tr></thead><tbody>'
-                . implode('', $rows)
-                . '</tbody></table></body></html>';
+                $rows = [];
+                foreach ($eligible as $event) {
+                    $period = (int)$event['period_sessions'];
+                    $change = (float)$event['change_pct'];
+                    $cellStyle = 'border:1px solid #cbd5e1;padding:8px;text-align:left;';
+                    $rows[] = '<tr>'
+                        . '<td style="' . $cellStyle . '">' . htmlspecialchars((string)$event['symbol'], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') . '</td>'
+                        . '<td style="' . $cellStyle . '">' . htmlspecialchars(strtoupper((string)$event['direction']), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') . '</td>'
+                        . '<td style="' . $cellStyle . '">' . ($change > 0 ? '+' : '') . number_format($change, 2) . '%</td>'
+                        . '<td style="' . $cellStyle . '">' . $period . '</td>'
+                        . '<td style="' . $cellStyle . '">' . htmlspecialchars((string)$event['start_date'], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') . '</td>'
+                        . '<td style="' . $cellStyle . '">' . htmlspecialchars((string)$event['end_date'], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') . '</td>'
+                        . '<td style="' . $cellStyle . '">' . number_format((float)$event['start_close'], 2) . '</td>'
+                        . '<td style="' . $cellStyle . '">' . number_format((float)$event['end_close'], 2) . '</td>'
+                        . '</tr>';
+                }
+                $isWatchlist = $scope === 'watchlist';
+                $heading = $isWatchlist ? 'WATCHLIST STOCK ALERTS' : 'Stock movement alerts';
+                $subject = $isWatchlist
+                    ? "WATCHLIST STOCK ALERTS — $today"
+                    : "Stock movement alerts — $today";
+                $headerStyle = 'background:#e2e8f0;border:1px solid #cbd5e1;padding:8px;text-align:left;';
+                $body = '<!doctype html><html><body style="font-family:Arial,sans-serif;color:#1f2937;">'
+                    . '<h2 style="font-weight:bold;">' . $heading . '</h2>'
+                    . '<p>Detected on ' . htmlspecialchars($today, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') . ':</p>'
+                    . '<table cellpadding="0" cellspacing="0" style="border-collapse:collapse;font-size:14px;">'
+                    . '<thead><tr>'
+                    . '<th style="' . $headerStyle . '">Symbol</th>'
+                    . '<th style="' . $headerStyle . '">Direction</th>'
+                    . '<th style="' . $headerStyle . '">Change</th>'
+                    . '<th style="' . $headerStyle . '">Sessions</th>'
+                    . '<th style="' . $headerStyle . '">Start date</th>'
+                    . '<th style="' . $headerStyle . '">End date</th>'
+                    . '<th style="' . $headerStyle . '">Start adjusted close</th>'
+                    . '<th style="' . $headerStyle . '">End adjusted close</th>'
+                    . '</tr></thead><tbody>'
+                    . implode('', $rows)
+                    . '</tbody></table></body></html>';
 
-            $error = null;
-            try {
-                stock_alert_send_email($recipient['email'], "Stock movement alerts — $today", $body);
-                $emailsSent++;
-            } catch (Throwable $sendError) {
-                stock_alert_log('Stock alert email delivery failed', $sendError);
-                $error = $sendError->getMessage();
-                $deliveryErrors[] = $recipient['email'] . ': ' . $error;
-            }
+                $error = null;
+                try {
+                    stock_alert_send_email($recipient['email'], $subject, $body);
+                    $emailsSent++;
+                } catch (Throwable $sendError) {
+                    stock_alert_log('Stock alert email delivery failed', $sendError);
+                    $error = $sendError->getMessage();
+                    $deliveryErrors[] = $recipient['email'] . ' (' . $scope . '): ' . $error;
+                }
 
-            foreach ($eligible as $event) {
-                stock_alert_query(
-                    $connection,
-                    "INSERT INTO stock_alert_deliveries (event_id, recipient_id, status, error, sent_at, updated_at)
-                     VALUES ($1, $2, $3, $4, CASE WHEN $3 = 'sent' THEN NOW() ELSE NULL END, NOW())
-                     ON CONFLICT (event_id, recipient_id) DO UPDATE SET
-                       status = EXCLUDED.status, error = EXCLUDED.error,
-                       sent_at = EXCLUDED.sent_at, updated_at = NOW()
-                     WHERE stock_alert_deliveries.status <> 'sent' OR EXCLUDED.status = 'sent'",
-                    [$event['id'], $recipient['id'], $error === null ? 'sent' : 'failed', $error]
-                );
+                foreach ($eligible as $event) {
+                    stock_alert_query(
+                        $connection,
+                        "INSERT INTO stock_alert_deliveries (event_id, recipient_id, status, error, sent_at, updated_at)
+                         VALUES ($1, $2, $3, $4, CASE WHEN $3 = 'sent' THEN NOW() ELSE NULL END, NOW())
+                         ON CONFLICT (event_id, recipient_id) DO UPDATE SET
+                           status = EXCLUDED.status, error = EXCLUDED.error,
+                           sent_at = EXCLUDED.sent_at, updated_at = NOW()
+                         WHERE stock_alert_deliveries.status <> 'sent' OR EXCLUDED.status = 'sent'",
+                        [$event['id'], $recipient['id'], $error === null ? 'sent' : 'failed', $error]
+                    );
+                }
             }
         }
 
@@ -576,6 +613,8 @@ function stock_alert_run(bool $forceRefresh = false, bool $forceDelivery = false
             'price_errors' => count($refresh['failures']),
             'delivery_errors' => $deliveryErrors,
             'refreshed_prices' => $mustRefresh,
+            'pruned_events' => $prunedHistory['events'],
+            'pruned_runs' => $prunedHistory['runs'],
         ];
     } catch (Throwable $error) {
         try {
@@ -604,7 +643,7 @@ function stock_alert_event_history($connection, int $limit = 100): array
     $limit = max(1, min(200, $limit));
     $result = stock_alert_query(
         $connection,
-        "SELECT e.symbol, e.direction, e.period_sessions, e.start_date, e.end_date,
+        "SELECT e.alert_scope, e.symbol, e.direction, e.period_sessions, e.start_date, e.end_date,
                 e.change_pct, e.start_close, e.end_close, e.detected_at,
                 COALESCE(string_agg(r.email || ': ' || d.status, ', ' ORDER BY r.email), 'Not sent') AS deliveries
          FROM stock_alert_events e

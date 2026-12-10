@@ -158,33 +158,29 @@ CREATE TABLE IF NOT EXISTS public.stock_alert_recipients (
 CREATE UNIQUE INDEX IF NOT EXISTS stock_alert_recipients_email_lower_uq
     ON public.stock_alert_recipients (LOWER(email));
 
-CREATE TABLE IF NOT EXISTS public.stock_alert_settings (
-    id SMALLINT PRIMARY KEY CHECK (id = 1),
-    enabled BOOLEAN NOT NULL DEFAULT TRUE,
-    thresholds JSONB NOT NULL,
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+CREATE TABLE IF NOT EXISTS public.stock_alert_rules (
+    scope TEXT NOT NULL CHECK (scope IN ('general', 'watchlist')),
+    lookback_sessions SMALLINT NOT NULL CHECK (lookback_sessions BETWEEN 1 AND 180),
+    active BOOLEAN NOT NULL DEFAULT FALSE,
+    fall_threshold NUMERIC(6,2) NOT NULL CHECK (fall_threshold BETWEEN 0.1 AND 100),
+    rise_threshold NUMERIC(6,2) NOT NULL CHECK (rise_threshold BETWEEN 0.1 AND 100),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (scope, lookback_sessions)
 );
-
-INSERT INTO public.stock_alert_settings (id, enabled, thresholds)
-VALUES (
-    1,
-    TRUE,
-    '{"1":{"fall":5.0,"rise":5.0},"2":{"fall":6.5,"rise":6.5},"3":{"fall":8.0,"rise":8.0},"4":{"fall":10.0,"rise":10.0},"5":{"fall":12.0,"rise":12.0}}'::jsonb
-)
-ON CONFLICT (id) DO NOTHING;
 
 CREATE TABLE IF NOT EXISTS public.stock_alert_events (
     id BIGSERIAL PRIMARY KEY,
+    alert_scope TEXT NOT NULL DEFAULT 'general' CHECK (alert_scope IN ('general', 'watchlist')),
     symbol TEXT NOT NULL,
     direction TEXT NOT NULL CHECK (direction IN ('rise', 'fall')),
-    period_sessions SMALLINT NOT NULL CHECK (period_sessions IN (1, 2, 3, 4, 5)),
+    period_sessions SMALLINT NOT NULL CHECK (period_sessions BETWEEN 1 AND 180),
     start_date DATE NOT NULL,
     end_date DATE NOT NULL,
     change_pct NUMERIC(10,4) NOT NULL,
     start_close NUMERIC(18,4) NOT NULL,
     end_close NUMERIC(18,4) NOT NULL,
     detected_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    UNIQUE (symbol, direction, period_sessions, end_date)
+    UNIQUE (alert_scope, symbol, direction, period_sessions, end_date)
 );
 
 CREATE TABLE IF NOT EXISTS public.stock_alert_deliveries (

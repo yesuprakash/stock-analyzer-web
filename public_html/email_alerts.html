@@ -82,21 +82,25 @@
       <button id="force-send" type="button">Resend today's alerts now (override daily limit)</button>
       <button id="logout" type="button">Sign out</button>
     </div>
-    <p class="note">The first check each trading day refreshes active-stock prices, checks after-close daily prices, and sends at most one digest per recipient. Schedule the PHP runner after the market closes for automatic alerts.</p>
+    <p class="note">The first check each trading day refreshes prices for stocks covered by active rules, checks after-close daily prices, and sends at most one digest per recipient for each alert scope. Schedule the PHP runner after the market closes for automatic alerts.</p>
     <p id="smtp-status" class="note"></p>
 
     <section class="panel">
-      <h3>Alert rules</h3>
+      <h3>All active-stock alert rules</h3>
       <form id="settings-form">
-        <label class="inline-check">
-          <input id="alerts-enabled" type="checkbox">
-          Enable rise/fall alerts
-        </label>
-        <p>Send an alert when the adjusted close changes by at least the threshold over the selected number of trading sessions.</p>
+        <p>Rules are loaded from PostgreSQL. Active rules alert on qualifying adjusted-close moves over the lookback period.</p>
         <div class="table-wrap">
           <table class="compact">
-            <thead><tr><th>Lookback</th><th>Fall threshold (%)</th><th>Rise threshold (%)</th></tr></thead>
-            <tbody id="thresholds"></tbody>
+            <thead><tr><th>Lookback</th><th>Active</th><th>Fall threshold (%)</th><th>Rise threshold (%)</th></tr></thead>
+            <tbody id="general-rules"></tbody>
+          </table>
+        </div>
+        <h3>Watchlist-only alert rules</h3>
+        <p>Qualifying watchlist moves are sent in a separate email, using the same configured recipients.</p>
+        <div class="table-wrap">
+          <table class="compact">
+            <thead><tr><th>Lookback</th><th>Active</th><th>Fall threshold (%)</th><th>Rise threshold (%)</th></tr></thead>
+            <tbody id="watchlist-rules"></tbody>
           </table>
         </div>
         <p><button type="submit">Save alert rules</button></p>
@@ -124,9 +128,10 @@
 
     <section class="panel">
       <h3>Recent detected movements and email deliveries</h3>
+      <p class="note">Alert events, delivery records, and run records are retained for 10 days.</p>
       <div class="table-wrap">
         <table>
-          <thead><tr><th>Detected</th><th>Stock</th><th>Direction</th><th>Period</th><th>Move</th><th>Dates</th><th>Delivery</th></tr></thead>
+          <thead><tr><th>Detected</th><th>Scope</th><th>Stock</th><th>Direction</th><th>Period</th><th>Move</th><th>Dates</th><th>Delivery</th></tr></thead>
           <tbody id="history"></tbody>
         </table>
       </div>
@@ -137,7 +142,7 @@
     const api = "stock_alerts.php";
     const message = document.getElementById("message");
     let csrf = "";
-    let settings = null;
+    let rules = [];
 
     function showMessage(text, isError = false) {
       message.textContent = text;
@@ -157,30 +162,46 @@
       return result;
     }
 
-    function renderThresholds() {
-      const body = document.getElementById("thresholds");
-      body.replaceChildren();
-      for (const period of [1, 3, 5]) {
-        const values = settings.thresholds[String(period)] || { fall: 5, rise: 5 };
-        const tr = document.createElement("tr");
-        const name = document.createElement("th");
-        name.textContent = `${period} session${period === 1 ? "" : "s"}`;
-        tr.appendChild(name);
-        for (const direction of ["fall", "rise"]) {
-          const td = document.createElement("td");
-          const input = document.createElement("input");
-          input.type = "number";
-          input.min = "0.1";
-          input.max = "100";
-          input.step = "0.1";
-          input.required = true;
-          input.dataset.period = String(period);
-          input.dataset.direction = direction;
-          input.value = values[direction];
-          td.appendChild(input);
-          tr.appendChild(td);
+    function renderRules() {
+      for (const scope of ["general", "watchlist"]) {
+        const body = document.getElementById(`${scope}-rules`);
+        body.replaceChildren();
+        const scopeRules = rules.filter(rule => rule.scope === scope);
+        for (const rule of scopeRules) {
+          const tr = document.createElement("tr");
+          const name = document.createElement("th");
+          name.textContent = `${rule.lookback_sessions} session${rule.lookback_sessions === 1 ? "" : "s"}`;
+          tr.appendChild(name);
+          const activeCell = document.createElement("td");
+          const activeLabel = document.createElement("label");
+          activeLabel.className = "inline-check";
+          const activeInput = document.createElement("input");
+          activeInput.type = "checkbox";
+          activeInput.checked = rule.active;
+          activeInput.dataset.scope = scope;
+          activeInput.dataset.period = String(rule.lookback_sessions);
+          activeInput.dataset.field = "active";
+          activeInput.setAttribute("aria-label", `Enable ${scope} alerts for ${rule.lookback_sessions} sessions`);
+          activeLabel.appendChild(activeInput);
+          activeCell.appendChild(activeLabel);
+          tr.appendChild(activeCell);
+          for (const direction of ["fall", "rise"]) {
+            const td = document.createElement("td");
+            const input = document.createElement("input");
+            input.type = "number";
+            input.min = "0.1";
+            input.max = "100";
+            input.step = "0.1";
+            input.required = true;
+            input.dataset.scope = scope;
+            input.dataset.period = String(rule.lookback_sessions);
+            input.dataset.field = `${direction}_threshold`;
+            input.value = rule[`${direction}_threshold`];
+            td.appendChild(input);
+            tr.appendChild(td);
+          }
+          body.appendChild(tr);
         }
-        body.appendChild(tr);
       }
     }
 
@@ -258,7 +279,7 @@
       if (rows.length === 0) {
         const row = document.createElement("tr");
         const cell = document.createElement("td");
-        cell.colSpan = 7;
+        cell.colSpan = 8;
         cell.textContent = "No movement alerts detected yet.";
         row.appendChild(cell);
         body.appendChild(row);
@@ -270,6 +291,7 @@
         const movement = Number(item.change_pct);
         const values = [
           new Date(item.detected_at).toLocaleString(),
+          item.alert_scope === "watchlist" ? "Watchlist" : "All active stocks",
           item.symbol,
           item.direction.toUpperCase(),
           `${item.period_sessions} session${Number(item.period_sessions) === 1 ? "" : "s"}`,
@@ -280,7 +302,7 @@
         values.forEach((value, index) => {
           const cell = document.createElement("td");
           cell.textContent = value;
-          if (index === 2 || index === 4) cell.className = movement > 0 ? "positive" : "negative";
+          if (index === 3 || index === 5) cell.className = movement > 0 ? "positive" : "negative";
           row.appendChild(cell);
         });
         body.appendChild(row);
@@ -290,14 +312,13 @@
     async function loadState() {
       const state = await request("state");
       csrf = state.csrf;
-      settings = state.settings;
+      rules = state.rules;
       document.getElementById("login-panel").hidden = true;
       document.getElementById("app").hidden = false;
-      document.getElementById("alerts-enabled").checked = settings.enabled;
       document.getElementById("smtp-status").textContent = state.smtp_configured
         ? "SMTP is configured."
         : "SMTP is not configured. Add STOCK_ALERT_SMTP_HOST, STOCK_ALERT_SMTP_PORT, STOCK_ALERT_SMTP_ENCRYPTION, STOCK_ALERT_SMTP_USER, STOCK_ALERT_SMTP_PASSWORD, and STOCK_ALERT_FROM_EMAIL to the project .env before sending email.";
-      renderThresholds();
+      renderRules();
       renderRecipients(state.recipients);
       renderHistory(state.history);
     }
@@ -337,16 +358,19 @@
 
     document.getElementById("settings-form").addEventListener("submit", async event => {
       event.preventDefault();
-      const thresholds = {};
-      for (const input of document.querySelectorAll("#thresholds input")) {
-        thresholds[input.dataset.period] ||= {};
-        thresholds[input.dataset.period][input.dataset.direction] = Number(input.value);
+      const currentRules = new Map(rules.map(rule => [
+        `${rule.scope}:${rule.lookback_sessions}`,
+        { ...rule },
+      ]));
+      for (const input of document.querySelectorAll("#general-rules input, #watchlist-rules input")) {
+        const rule = currentRules.get(`${input.dataset.scope}:${input.dataset.period}`);
+        if (!rule) continue;
+        if (input.dataset.field === "active") rule.active = input.checked;
+        else rule[input.dataset.field] = Number(input.value);
       }
       try {
-        await request("save_settings", {
-          enabled: document.getElementById("alerts-enabled").checked,
-          thresholds,
-        });
+        await request("save_rules", { rules: [...currentRules.values()] });
+        rules = [...currentRules.values()];
         showMessage("Alert rules saved.");
       } catch (error) {
         showMessage(error.message, true);
@@ -376,7 +400,7 @@
     });
 
     document.getElementById("run-check").addEventListener("click", async () => {
-      if (!confirm("Run the alert check now? On the first run today, this refreshes prices for all 130 stocks.")) return;
+      if (!confirm("Run the alert check now? On the first run today, this refreshes prices for the stocks covered by active rules.")) return;
       const button = document.getElementById("run-check");
       button.disabled = true;
       showMessage("Refreshing daily prices and checking alert rules. This may take a few minutes.");

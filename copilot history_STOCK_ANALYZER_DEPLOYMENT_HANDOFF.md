@@ -341,3 +341,38 @@ For all changes since the prior deployment archive, deploy the following local f
 - `stock_analyzer_bootstrap.php`
 
 No database migration, `.env`, or virtual-environment update is required for these UI and endpoint changes. The previously documented `stock-analyzer-deploy.zip` predates these latest edits and should not be assumed to contain them. No successful post-deployment validation is confirmed yet.
+
+## 2026-12-10 database-driven alerts, retention, and research refresh
+
+### Email alert rules and watchlist alerts
+
+The local alert implementation now reads alert periods, thresholds, active state, and scope from PostgreSQL `stock_alert_rules`; alert periods are no longer hardcoded in the Email Alerts UI or runner. Rules support `general` (all active stocks) and `watchlist` scopes. The UI displays both scopes and saves rule changes. Lookbacks can be configured from 1 to 180 sessions.
+
+`stock_alert_database_rules_migration.sql` migrates existing JSONB thresholds, creates general and watchlist rule rows, adds `alert_scope` to events, and updates the event constraints. Existing active 1/3/5-session settings are preserved from the old settings row; 2/4 and the new 10/15 periods are initially inactive. New 10/15 thresholds default to 15% and 20%. Watchlist rules are initially inactive and use the same configured recipient list. Watchlist alerts use a distinct uppercase email subject and bold body heading; email subject lines cannot themselves be formatted bold.
+
+For an existing database, use `stock_alert_database_rules_migration.sql`, not `stock_analyzer_new_tables.sql` or the superseded `stock_alert_periods_1_to_5_migration.sql`. The old JSON settings table is dropped after its settings are copied. The application DB role needs `SELECT, UPDATE` on `stock_alert_rules`; it also needs `DELETE` on `stock_alert_events` and `stock_alert_runs` for retention cleanup. Explicit confirmation that the rules migration was run has not been recorded.
+
+### Alert history retention and server verification
+
+`backend/stock_alert_lib.php` now has shared `stock_alert_prune_history()`, which deletes alert events older than 10 days and run records older than 10 calendar days. Event deletion cascades to `stock_alert_deliveries`. Cleanup runs through the alert runner and both Email Alerts run buttons. A forced Performance API refresh also invokes cleanup on its first batch and returns deleted-row counts; `public_html/price_performance.html` displays them.
+
+The server copy of `backend/stock_alert_lib.php` initially lacked this cleanup. After the updated file was deployed and the alert button run, the user confirmed the database had 60 events, 0 older than 10 days, and an oldest event timestamp of `2026-12-01 01:30:09`. This verifies the alert cleanup is operating on the queried database.
+
+The matching Email Alerts files are `backend/stock_alert_lib.php`, `public_html/stock_alerts.php`, and `public_html/email_alerts.html`. A prior browser error, `Cannot read properties of undefined (reading 'enabled')`, was traced to an old Email Alerts page expecting the removed `settings.enabled` response; deploy the matching current HTML/API together and hard-refresh the browser.
+
+The Performance force-refresh cleanup integration is local and passed PHP/JavaScript syntax checks, but server deployment and post-deployment verification are not confirmed. Deploy `backend/stock_alert_lib.php`, `public_html/price_performance.php`, and `public_html/price_performance.html` for that integration. The force-refresh button also makes fresh Yahoo Finance requests for the active stocks.
+
+### Research refresh and retention
+
+`stock_research_run()` is called only by `public_html/stock_research_runner.php`, which rejects web requests and runs from CLI. No research cron schedule was confirmed. A 10-day cleanup for `stock_research_runs` and its cascading recommendation/article rows was added, but research refresh was subsequently disabled at its entry point with `STOCK_RESEARCH_REFRESH_ENABLED = false` in `backend/stock_research_lib.php`. Manual or scheduled runner calls now return `status: disabled` without opening a DB connection or writing run, recommendation, or article rows. Existing research data and the read-only research API remain; cleanup does not run while refresh is disabled. Deployment of this library change is not confirmed.
+
+### Other table growth notes
+
+- The user reports `public.predictions` currently has 138 rows and is not growing. `stock_analyzer.py` still catches and logs a failed `TRUNCATE` then continues inserting, so a future permission failure could cause growth; the DB role needs `TRUNCATE` permission.
+- `prediction_summary` is deleted and rebuilt on analyzer runs.
+- `stock_master`, alert recipients, and alert rules are administration/configuration tables, not continuously populated by scheduled inserts. `stock_watchlist` is user-managed and capped by its configured maximum.
+- Optional research tables are `stock_research_runs`, `stock_research_recommendations`, and `stock_research_articles`; their writes are disabled locally as described above.
+
+### Validation and current state
+
+The latest local alert and research PHP files passed `php -l`; the Email Alerts and Performance inline JavaScript passed syntax checks; `git diff --check` passed. No live database migration or deployment is performed by this handoff update. Preserve unrelated worktree changes during packaging.

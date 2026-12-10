@@ -212,13 +212,14 @@ try {
     }
 
     $performanceStocks = stock_master_symbols($connection);
-    pg_close($connection);
     if ($performanceStocks === []) {
+        pg_close($connection);
         respond(['error' => 'No active stocks are available. Enable stocks in Stock List management.'], 400);
     }
 
     $action = $_GET['action'] ?? '';
     if ($action === 'stocks') {
+        pg_close($connection);
         respond([
             'stocks' => $performanceStocks,
             'count' => count($performanceStocks),
@@ -239,6 +240,11 @@ try {
         respond(['error' => 'Invalid batch offset or limit.'], 400);
     }
     $forceRefresh = ($_GET['force'] ?? '0') === '1';
+    $prunedHistory = null;
+    if ($forceRefresh && $offset === 0) {
+        $prunedHistory = stock_alert_prune_history($connection);
+    }
+    pg_close($connection);
 
     $symbols = array_slice($performanceStocks, $offset, $limit);
     [$cacheFile, $lockFile] = cachePaths();
@@ -317,6 +323,7 @@ try {
         'count' => count($rows),
         'total' => count($performanceStocks),
         'force_refresh' => $forceRefresh,
+        'pruned_history' => $prunedHistory,
         'rows' => $rows,
     ]);
 } catch (InvalidArgumentException $error) {

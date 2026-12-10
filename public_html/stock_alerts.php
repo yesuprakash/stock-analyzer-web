@@ -127,35 +127,80 @@ try {
         stock_alert_api_respond([
             'authenticated' => true,
             'csrf' => $_SESSION['stock_alert_csrf'],
-            'settings' => stock_alert_load_settings($connection),
+            'rules' => stock_alert_load_rules($connection),
             'recipients' => $recipientRows,
             'history' => stock_alert_event_history($connection),
             'smtp_configured' => stock_alert_smtp_configured(),
         ]);
     }
 
-    if ($action === 'save_settings') {
+    if ($action === 'save_rules') {
         $body = stock_alert_api_body();
-        $thresholds = [];
-        foreach (STOCK_ALERT_PERIODS as $period) {
-            $values = $body['thresholds'][(string)$period] ?? null;
-            if (!is_array($values)) {
-                throw new InvalidArgumentException("Missing thresholds for $period sessions.");
+        $rules = $body['rules'] ?? null;
+        if (!is_array($rules) || $rules === []) {
+            throw new InvalidArgumentException('At least one alert rule is required.');
+        }
+
+        $validated = [];
+        $seen = [];
+        foreach ($rules as $rule) {
+            if (!is_array($rule)) {
+                throw new InvalidArgumentException('Invalid alert rule.');
             }
+            $scope = $rule['scope'] ?? null;
+            if (!is_string($scope) || !in_array($scope, ['general', 'watchlist'], true)) {
+                throw new InvalidArgumentException('Invalid alert rule scope.');
+            }
+            $period = filter_var($rule['lookback_sessions'] ?? null, FILTER_VALIDATE_INT);
+            if ($period === false || $period < 1 || $period > 180) {
+                throw new InvalidArgumentException('Lookback sessions must be between 1 and 180.');
+            }
+            $key = $scope . ':' . $period;
+            if (isset($seen[$key])) {
+                throw new InvalidArgumentException('Duplicate alert rule.');
+            }
+            $seen[$key] = true;
+
             foreach (['fall', 'rise'] as $direction) {
-                $value = filter_var($values[$direction] ?? null, FILTER_VALIDATE_FLOAT);
+                $field = $direction . '_threshold';
+                $value = filter_var($rule[$field] ?? null, FILTER_VALIDATE_FLOAT);
                 if ($value === false || $value < 0.1 || $value > 100) {
                     throw new InvalidArgumentException('Thresholds must be between 0.1% and 100%.');
                 }
-                $thresholds[(string)$period][$direction] = round((float)$value, 2);
+                $validated[$key][$field] = round((float)$value, 2);
             }
+            $validated[$key]['scope'] = $scope;
+            $validated[$key]['lookback_sessions'] = $period;
+            $validated[$key]['active'] = stock_alert_api_bool($rule, 'active');
         }
-        $encoded = json_encode($thresholds, JSON_THROW_ON_ERROR);
-        stock_alert_query(
-            $connection,
-            'UPDATE stock_alert_settings SET enabled = $1, thresholds = $2::jsonb, updated_at = NOW() WHERE id = 1',
-            [stock_alert_api_bool($body, 'enabled') ? 'true' : 'false', $encoded]
-        );
+
+        stock_alert_query($connection, 'BEGIN');
+        try {
+            foreach ($validated as $rule) {
+                $updated = stock_alert_query(
+                    $connection,
+                    'UPDATE stock_alert_rules
+                     SET active = $3, fall_threshold = $4, rise_threshold = $5, updated_at = NOW()
+                     WHERE scope = $1 AND lookback_sessions = $2',
+                    [
+                        $rule['scope'],
+                        (string)$rule['lookback_sessions'],
+                        $rule['active'] ? 'true' : 'false',
+                        (string)$rule['fall_threshold'],
+                        (string)$rule['rise_threshold'],
+                    ]
+                );
+                if (pg_affected_rows($updated) !== 1) {
+                    throw new InvalidArgumentException(
+                        'An alert rule no longer exists. Reload the page and try again.'
+                    );
+                }
+            }
+            stock_alert_query($connection, 'COMMIT');
+        } catch (Throwable $error) {
+            stock_alert_query($connection, 'ROLLBACK');
+            throw $error;
+        }
         stock_alert_api_respond(['saved' => true]);
     }
 
